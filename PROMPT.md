@@ -2,7 +2,7 @@
 
 Paste one of these into Muse **after** installing the skill. Muse builds a Space that collects well-received skill repos from X every day as cards you can triage with one tap. Nothing is installed automatically.
 
-Idea credit: the "Muse 採用窓口" prompt by [@__A__Taro](https://x.com/__A__Taro/status/2130637799481278723), which collects Muse tips from X. This version narrows it to GitHub skill repos and adds the GitHub and safety checks.
+Idea credit: the "Muse 採用窓口" prompt by [@__A__Taro](https://x.com/__A__Taro/status/2130637799481278723), which collects Muse tips from X. This version narrows it to GitHub skill repos and adds the GitHub and safety checks. It needs one X search source set up; see the README.
 
 ---
 
@@ -12,7 +12,7 @@ Idea credit: the "Muse 採用窓口" prompt by [@__A__Taro](https://x.com/__A__T
 スキル「muse_skill_scout」を使って、Xで評判の良いMuse向けスキルリポジトリを毎日集め、スペース「スキル採用窓口」にカードで貯める仕組みを作ってください。インストールは自動でせず、報告だけにしてください。
 
 ■ 毎日のチェック
-・毎日、設定した開始時刻（初期値07:00）に scout.py を --hours 24 --new-only で実行する。
+・毎日、設定した開始時刻（初期値07:00）に scout.py を --hours 24 --new-only で実行する。Xの検索手段（X API／xAI／Grok CLI）が未設定なら、最初に選択肢と費用を見せて私に選ばせる。
 ・閾値は設定欄の値（いいね初期値20、ブックマーク初期値5、GitHubスター初期値0）を使う。
 ・レポートの各リポジトリについて、Meta のパーソナルAIエージェント「Muse」と関係ないもの（バンドのMUSE、別製品、Museと無関係のツール）は除く。
 ・既にカードがあるリポジトリは追加しない（カードのリポジトリ名で照合）。新しい推薦ポストが来たら、既存カードの「Xでの評価」に追記する。
@@ -44,7 +44,7 @@ Idea credit: the "Muse 採用窓口" prompt by [@__A__Taro](https://x.com/__A__T
 Using the muse_skill_scout skill, build me a Space called "Skill intake" that collects well-received Muse skill repos from X every day as cards. Report only; never install anything on your own.
 
 Daily check
-- Every day at the start time (default 07:00), run scout.py with --hours 24 --new-only, using the thresholds from the settings panel (likes 20, bookmarks 5, GitHub stars 0 by default).
+- Every day at the start time (default 07:00), run scout.py with --hours 24 --new-only (if no X search source is set up yet, show me the options and costs first and let me choose), using the thresholds from the settings panel (likes 20, bookmarks 5, GitHub stars 0 by default).
 - Drop anything not about Meta's personal AI agent Muse (the band, other products named Muse, tools merely mentioned near the word).
 - Do not add a repo that already has a card (match on repo name). If a new post recommends an existing card's repo, append it to that card's "On X" list.
 

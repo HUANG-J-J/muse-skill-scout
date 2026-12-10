@@ -12,12 +12,28 @@ Use the built-in web search instead for questions about one named repo, and `gro
 
 ## How it works
 
-`scout.py` sits next to this file. It needs Python 3.8+ and network access, nothing else: no X login, no API keys.
+`scout.py` sits next to this file. It needs Python 3.8+, network access, and one way to search X (below).
 
-1. Yahoo! Realtime Search (public, no login) finds posts that mention Muse and link to github.com, plus popular "N picks ↓" posts whose links sit in the author's own replies.
+1. One search source finds posts that mention Muse and link to github.com, plus popular "N picks ↓" posts whose links sit in the author's own replies.
 2. The fxtwitter JSON API (`api.fxtwitter.com`, no login) verifies each post's likes, bookmarks and date, expands t.co links, reads the quoted post and walks the author's self-reply thread.
 3. The GitHub API checks each repo: stars, last push, license, archived, `SKILL.md` / `skill.yaml` files, and scans up to three `SKILL.md` files for red flags.
 4. Repos are ranked and written to a Markdown and a JSON report. Repos seen in earlier runs are marked so new ones stand out.
+
+## Search sources
+
+X has no free search, so the search step uses whichever of these is set up (`--source auto` tries them in this order). Verifying posts and checking GitHub are free either way.
+
+| `--source` | Needs | Cost |
+|---|---|---|
+| `x-api` | `X_BEARER_TOKEN` env var (official X API, pay-per-use) | about $0.005 a post read, capped by `--max-posts` (default 150, so ≤ $0.75 a run) |
+| `xai` | `XAI_API_KEY` env var | about $5 per 1k posts fetched plus tokens |
+| `grok-cli` | Grok Build 1.x CLI signed in (same setup as the `grok_x_search` skill) | no extra cost beyond the user's plan |
+| `posts` | post URLs via `--post URL ...` or `--posts-file` | free |
+
+- If the script exits with "No way to search X is set up", tell the user the four options with their costs and let them choose. Do not pick a paid one for them.
+- Never ask the user to paste a token or key into chat. They set environment variables themselves.
+- If `grok-cli` reports the session expired, follow the `grok_x_search` skill's device-code sign-in with the user present, then re-run.
+- Free route without any key: use your own web search to find x.com post URLs about Muse skills (for example `site:x.com Muse スキル github`), then pass them with `--post`. Thresholds still apply.
 
 ## Running it
 
@@ -33,7 +49,8 @@ cd ~/workspace && python3 ~/workspace/custom-skills/muse_skill_scout/scout.py \
 - By default only repos with a `SKILL.md` or `skill.yaml` are reported. `--include-tools` also keeps libraries, apps and design references that posts recommend (three.js, FFmpeg and so on).
 - `--new-only` reports only repos not seen in earlier runs. Use it for scheduled runs.
 - `--min-stars N` sets a GitHub star floor.
-- A run takes 2 to 6 minutes because requests are spaced out to stay polite. Run it in the background and tell the user it is running.
+- A run takes 2 to 6 minutes because requests are spaced out to stay polite (`grok-cli` adds its own search time). Run it in the background and tell the user it is running.
+- Report what a paid run cost: the script logs the X API post count or the xAI usage numbers.
 - Without `GITHUB_TOKEN` the anonymous GitHub limit (60 calls an hour) caps a run at about 28 repos; when it runs low the script only probes the repo root and linked folders for skill files. If the user already has a GitHub token in the environment, the script uses it. Never ask the user to paste a token into chat.
 - The last line on stdout is a JSON summary with the report paths.
 
@@ -61,7 +78,7 @@ When the user wants a daily digest, schedule one run a day at the time they choo
 
 ## Limits
 
-- Yahoo! Realtime Search mostly indexes Japanese-language X. English and Chinese posts appear, but coverage is thinner. Searches are keyword-based (`url:github.com muse` and a few variants).
+- The X API source is keyword-based (`muse url:github.com` and a Muse + github / skill / スキル query). `xai` and `grok-cli` let Grok choose posts, so results vary between runs.
 - Links that appear only in images, or in replies beyond the first page of the conversation, are missed.
-- fxtwitter and Yahoo are unofficial routes. If either changes format the script logs a warning and returns fewer results. Say so instead of guessing.
+- fxtwitter is an unofficial route. If it changes format the script logs a warning and returns fewer results. Say so instead of guessing.
 - Like and bookmark counts are snapshots taken at run time.

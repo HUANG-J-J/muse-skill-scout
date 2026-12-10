@@ -5,11 +5,11 @@ A skill for Meta's **Muse** that goes onto X, finds the GitHub skill repos peopl
 **[日本語](#日本語) · [中文](#中文)**
 
 ```
-X (public posts, no login)        GitHub
-  Yahoo! Realtime Search  ──►  fxtwitter API  ──►  repo API + raw files  ──►  report.md / report.json
-  "url:github.com muse"        likes, bookmarks,    stars, last push,           ranked, deduped,
-  + "N picks ↓" list posts     t.co links, quotes,  SKILL.md / skill.yaml,      new repos marked
-                               self-reply threads   red-flag scan
+search X (pick one)          verify (free)          GitHub (free)
+  X API recent search   ──►  fxtwitter API    ──►  repo API + raw files  ──►  report.md / report.json
+  xAI x_search               likes, bookmarks,     stars, last push,          ranked, deduped,
+  Grok CLI x_search          t.co links, quotes,   SKILL.md / skill.yaml,     new repos marked
+  post URLs you paste        self-reply threads    red-flag scan
 ```
 
 ## Why
@@ -20,12 +20,25 @@ Muse skill recommendations scroll past on X all day ("save this: 8 GitHub repos 
 
 | Step | Source | Kept only if |
 |---|---|---|
-| Find posts | Yahoo! Realtime Search (public, no login) | mentions Muse and links to github.com, or is a popular list post whose links are in the author's replies |
+| Find posts | one of the sources below | mentions Muse and links to github.com, or is a popular list post whose links are in the author's replies |
 | Verify posts | `api.fxtwitter.com` (no login) | posted inside the window, likes ≥ 20 and bookmarks ≥ 5 (both configurable) |
 | Check repos | GitHub API + raw.githubusercontent.com | repo exists, has a `SKILL.md` or `skill.yaml` (turn off with `--include-tools`), stars ≥ `--min-stars` |
 | Red flags | up to 3 `SKILL.md` files per repo | flagged, not dropped: `curl \| sh`, cookies / `auth_token`, passwords, private keys, `rm -rf`, base64 payloads, prompt-injection phrasing |
 
 Ranking: `2·log10(1 + E) + 0.5·log10(1 + stars) + 0.7·(extra recommenders) + 1.5 if skill files (+1 more if Muse-native skill.yaml) − 1 if archived − 0.5 per red flag`, where `E = (likes + 3·bookmarks) / √(repos linked by that post)`. Bookmarks weigh 3× because "save this" is the strongest signal on these posts; the square root stops one viral "18 repos" post from lifting all 18 equally.
+
+## Pick how it searches X
+
+X has no free search anymore (Nitter and xcancel are gone), so you bring one of these. Only the search step needs it; verifying posts and checking GitHub stay free.
+
+| Source | Set up | Cost per daily run | Notes |
+|---|---|---|---|
+| `x-api` | `X_BEARER_TOKEN` from [console.x.com](https://console.x.com) | ≤ $0.75 (≤ 150 posts × $0.005, `--max-posts`) | Official, exact counts, most complete. Prepaid pay-per-use credits. |
+| `xai` | `XAI_API_KEY` from [console.x.ai](https://console.x.ai) | roughly $0.5–1.5 ($5 / 1k posts fetched + tokens) | Grok picks the posts, so recall varies run to run. Model via `--xai-model` / `XAI_MODEL`. |
+| `grok-cli` | Grok Build **1.x** CLI signed in with SuperGrok / X Premium (see [muse-grok-x-search](https://github.com/kgmkm/muse-grok-x-search)) | $0 extra, uses your plan's allowance | Sessions expire; re-run `grok login --device-code`. 2.x "unified" builds can't use x_search. |
+| `posts` | nothing: `--post URL ...` or `--posts-file` | free | You (or Muse's web search) find the posts; the script scores them. |
+
+`--source auto` (default) uses the first one available in that order. `--post` URLs are checked on top of any source.
 
 ## Install in Muse
 
@@ -50,9 +63,11 @@ For a daily card board with read / consider / adopt buttons, paste [`PROMPT.md`]
 It's one Python file, standard library only (3.8+). It works from a laptop, a cron job or another agent too.
 
 ```bash
+export X_BEARER_TOKEN=...                           # or XAI_API_KEY, or a signed-in grok CLI
 python3 scout.py --hours 168                       # last 7 days
 python3 scout.py --hours 24 --new-only             # daily: only repos not seen before
 python3 scout.py --hours 72 --include-tools --min-stars 50   # also libraries and apps
+python3 scout.py --post https://x.com/user/status/123... https://x.com/...   # free: score posts you found
 ```
 
 | Flag | Default | |
@@ -62,7 +77,10 @@ python3 scout.py --hours 72 --include-tools --min-stars 50   # also libraries an
 | `--min-stars` | 0 | GitHub star floor |
 | `--include-tools` | off | also report repos with no `SKILL.md` / `skill.yaml` (three.js, FFmpeg and so on) |
 | `--new-only` | off | hide repos reported in earlier runs |
-| `--pages` | 3 | Yahoo result pages per query (40 posts each) |
+| `--source` | auto | `x-api`, `xai`, `grok-cli` or `posts` |
+| `--post` / `--posts-file` | | extra post URLs or IDs to check (ignore `--hours`, still need the thresholds) |
+| `--max-posts` | 150 | x-api spending cap: most posts read per run |
+| `--xai-model` | `grok-4.7` | xai model (or env `XAI_MODEL`) |
 | `--max-repos` | 28 (40 with token) | GitHub checks per run, strongest X signal first |
 | `--out` / `--state` | `scout-out/report`, `scout-out/state.json` | outputs; state holds dedupe and a 24h GitHub cache |
 
@@ -70,23 +88,24 @@ python3 scout.py --hours 72 --include-tools --min-stars 50   # also libraries an
 
 ## Sample output
 
-See [`examples/sample-report.md`](examples/sample-report.md), a real 72-hour run.
+See [`examples/sample-report.md`](examples/sample-report.md), a real run on posts passed with `--post`.
 
 ## Limits
 
-- Yahoo! Realtime Search covers Japanese-language X best; English and Chinese posts show up but more thinly. That fits where Muse skill sharing is loudest right now, but you will miss some posts.
 - Links that appear only inside images are missed, and so are links deeper than the first page of replies.
-- Yahoo and fxtwitter are unofficial, unauthenticated routes. If either changes format, the script logs it and returns fewer results instead of guessing.
+- fxtwitter is an unofficial, unauthenticated route. If it changes format, the script logs it and returns fewer results instead of guessing.
+- The X API source runs two keyword queries (`muse url:github.com`, and Muse + github / skill / スキル for list posts). Posts that never say "Muse" in text are out of reach.
+- The `xai` and `grok-cli` sources let Grok choose which posts to return, so two runs can differ. Verification afterwards is the same.
 - "Mentions Muse" is a keyword match. The skill tells Muse to drop posts about the band or other products; when run standalone, skim the report.
 - A red flag means "read this part", not "malicious". A cookie-based X connector will always mention cookies.
 
 ## Credits
 
-- Idea: [@__A__Taro](https://x.com/__A__Taro/status/2130637799481278723)'s "Muse 採用窓口" prompt, which collects Muse tips from X through Yahoo! Realtime Search and fxtwitter. This repo narrows it to skill repos and adds the GitHub and safety checks.
+- Idea: [@__A__Taro](https://x.com/__A__Taro/status/2130637799481278723)'s "Muse 採用窓口" prompt, which collects Muse tips from X and verifies them with fxtwitter. This repo narrows it to skill repos, swaps the search for official / Grok routes, and adds the GitHub and safety checks.
 - Muse skill layout (`SKILL.md` + `skill.yaml` under `~/workspace/custom-skills/`) follows [kgmkm/muse-grok-x-search](https://github.com/kgmkm/muse-grok-x-search).
 - [FxEmbed / fxtwitter](https://github.com/FxEmbed/FxEmbed) for the public post API.
 
-Not affiliated with Meta, X, Yahoo! JAPAN or GitHub.
+Not affiliated with Meta, X, xAI or GitHub.
 
 ## License
 
@@ -96,9 +115,10 @@ MIT
 
 ## 日本語
 
-**Xで評判のMuse向けスキルリポジトリを自動で探すスキル**です。ログイン不要・APIキー不要。
+**Xで評判のMuse向けスキルリポジトリを自動で探すスキル**です。
 
-- Yahoo!リアルタイム検索で「Museに触れていて github.com のリンクがあるポスト」と「○選↓」形式のまとめポスト（リンクは本人のリプ欄）を集めます。
+- X の検索は次のどれかを使います：X API（`X_BEARER_TOKEN`、1回あたり最大約$0.75）／xAI の x_search（`XAI_API_KEY`）／Grok Build CLI（SuperGrok・X Premium なら追加費用なし）／ポストのURLを直接渡す（無料）。
+- 「Museに触れていて github.com のリンクがあるポスト」と「○選↓」形式のまとめポスト（リンクは本人のリプ欄）を集めます。
 - fxtwitter でいいね・ブックマーク・投稿日時を実測し、閾値（初期値：いいね20／ブックマーク5）を超えたものだけ残します。
 - GitHub でスター数・最終更新・ライセンス・`SKILL.md` / `skill.yaml` の有無を確認し、`SKILL.md` に危ない記述（`curl | sh`、Cookie や `auth_token`、パスワード、秘密鍵など）がないかざっと見ます。
 - 結果はランキング付きのレポートで届きます。**インストールは自動でしません。**
@@ -109,9 +129,10 @@ MIT
 
 ## 中文
 
-**让 Muse 上 X 去找大家都在夸的 Muse 技能仓库。** 不用登录 X，不用 API key。
+**让 Muse 上 X 去找大家都在夸的 Muse 技能仓库。**
 
-- 用 Yahoo!リアルタイム検索 找提到 Muse 且带 github.com 链接的帖子，以及「N 选↓」这类链接放在作者自己回复里的合集帖。
+- 搜 X 四选一：X 官方 API（`X_BEARER_TOKEN`，每次最多约 $0.75）、xAI 的 x_search（`XAI_API_KEY`）、Grok Build CLI（有 SuperGrok / X Premium 就不额外花钱）、直接贴帖子链接（免费）。
+- 找提到 Muse 且带 github.com 链接的帖子，以及「N 选↓」这类链接放在作者自己回复里的合集帖。
 - 用 fxtwitter 实测赞数、收藏数和发帖时间，只留过阈值的帖子（默认赞 ≥20、收藏 ≥5）。
 - 去 GitHub 查 star、最近更新、许可证，看有没有 `SKILL.md` / `skill.yaml`，再扫一遍 `SKILL.md` 里的危险写法（`curl | sh`、Cookie / `auth_token`、密码、私钥等）。
 - 输出排好序的报告，**不会自动安装**，装不装你说了算。

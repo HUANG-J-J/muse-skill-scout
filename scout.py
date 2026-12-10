@@ -1,12 +1,14 @@
 #!/usr/bin/env python3
 """muse-skill-scout: find GitHub skill repos that people on X are praising for Meta's Muse.
 
-Pipeline (no X login, no API keys required):
-  1. Yahoo! Realtime Search (search.yahoo.co.jp/realtime) for posts that mention Muse
-     and link to github.com, plus popular "N picks" posts whose links sit in the author's
-     own replies.
-  2. fxtwitter JSON API to verify each post's likes / bookmarks / date and to expand
-     t.co links, quoted posts and the author's self-reply thread.
+Pipeline:
+  1. Find candidate X posts that mention Muse and point at GitHub, from one source:
+       x-api     official X API v2 recent search (X_BEARER_TOKEN, pay-per-use)
+       xai       xAI Responses API with the x_search tool (XAI_API_KEY)
+       grok-cli  Grok Build CLI's x_search (SuperGrok / X Premium sign-in)
+       posts     post URLs you pass in (--post / --posts-file), free
+  2. fxtwitter JSON API (free, no login) to verify each post's likes / bookmarks / date and
+     to expand t.co links, quoted posts and the author's self-reply thread.
   3. GitHub REST API to check each repo: stars, last push, license, SKILL.md / skill.yaml
      files, and a quick red-flag scan of the SKILL.md text.
 
@@ -20,32 +22,39 @@ import json
 import math
 import os
 import re
+import shutil
+import subprocess
 import sys
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
 
-VERSION = "0.1.0"
+VERSION = "0.2.0"
 # Cloudflare in front of fxtwitter rejects short user agents, so send a browser-like one.
 UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
       "(KHTML, like Gecko) Chrome/131.0 Safari/537.36")
 JST = dt.timezone(dt.timedelta(hours=9))
 
-# Posts that link to github.com directly.
-LINK_QUERIES = [
-    "url:github.com muse",
-    "url:github.com Muse スキル",
-    "url:github.com Muse skill",
+# X API recent-search queries. The first finds posts with a GitHub link; the second finds
+# popular list posts ("8 picks ↓") whose links sit in the author's own replies.
+X_API_QUERIES = [
+    "muse url:github.com -is:retweet",
+    "muse (github OR リポジトリ OR スキル OR skill OR skills) -is:retweet -is:reply -url:github.com",
 ]
-# Popular list posts ("8 picks ↓") whose GitHub links usually sit in the author's replies.
-ROOT_QUERIES = [
-    "Muse github",
-    "Muse スキル github",
-    "Muse リポジトリ",
-]
-ROOT_HINT = re.compile(r"github|リポジトリ|スキル|skill|repo", re.I)
+# Prompt for the Grok-based sources (xAI API and Grok CLI).
+GROK_PROMPT = (
+    "Use X search only (no web search). This is a read-only task: never post, reply, like, "
+    "repost or follow. Find X posts from {since} to {until} (UTC) about Meta's personal AI "
+    "agent \"Muse\" that recommend GitHub repositories, skills or tools to add to Muse, in any "
+    "language (Japanese posts are common, e.g. \"Muse スキル\", \"GitHub\", \"○選\"). Include list "
+    "posts whose GitHub links are in the author's own replies. Ignore the band Muse and other "
+    "products named Muse. Prefer posts with many likes and bookmarks. Return up to {n} posts, "
+    "one per line, each as its direct URL in the form https://x.com/<handle>/status/<id> . "
+    "If nothing matches, answer exactly: NOT FOUND."
+)
 MUSE_WORD = re.compile(r"muse", re.I)
+STATUS_URL = re.compile(r"(?:x|twitter)\.com/[A-Za-z0-9_]{1,15}/status(?:es)?/(\d{8,20})", re.I)
 
 GH_RESERVED = {
     "about", "apps", "collections", "contact", "customer-stories", "enterprise", "events",
@@ -80,17 +89,23 @@ class Http:
         self.last = {}
         self.gh_remaining = None
 
-    def get(self, url, headers=None, want_json=True, retries=2):
+    def get(self, url, headers=None, want_json=True, retries=2, data=None, timeout=25, strict=False):
+        """GET (or POST JSON when data is given). Returns None on failure unless strict."""
         host = urllib.parse.urlparse(url).netloc
         wait = self.delay - (time.time() - self.last.get(host, 0))
         if wait > 0:
             time.sleep(wait)
         h = {"User-Agent": UA, "Accept-Language": "ja,en;q=0.8"}
+        body_bytes = None
+        if data is not None:
+            body_bytes = json.dumps(data).encode("utf-8")
+            h["Content-Type"] = "application/json"
         if headers:
             h.update(headers)
         for attempt in range(retries + 1):
             try:
-                with urllib.request.urlopen(urllib.request.Request(url, headers=h), timeout=25) as r:
+                req = urllib.request.Request(url, headers=h, data=body_bytes)
+                with urllib.request.urlopen(req, timeout=timeout) as r:
                     self.last[host] = time.time()
                     if host == "api.github.com":
                         rem = r.headers.get("X-RateLimit-Remaining")
@@ -99,15 +114,20 @@ class Http:
                     return json.loads(body) if want_json else body
             except urllib.error.HTTPError as e:
                 self.last[host] = time.time()
-                if e.code in (404, 410, 451):
-                    return None
                 if e.code == 403 and host == "api.github.com":
                     raise GithubLimit("GitHub API rate limit hit. Set GITHUB_TOKEN to raise it.")
+                if strict and (e.code < 500 and e.code != 429 or attempt == retries):
+                    detail = e.read().decode("utf-8", "replace")[:300]
+                    raise SourceError("%s -> HTTP %s %s" % (host, e.code, detail))
+                if e.code in (404, 410, 451):
+                    return None
                 if attempt == retries:
                     log("  ! %s -> HTTP %s" % (url[:100], e.code))
                     return None
             except (urllib.error.URLError, TimeoutError, ValueError, OSError) as e:
                 if attempt == retries:
+                    if strict:
+                        raise SourceError("%s -> %s" % (host, e))
                     log("  ! %s -> %s" % (url[:100], e))
                     return None
             time.sleep(2 * (attempt + 1))
@@ -124,41 +144,152 @@ class GithubLimit(Exception):
     pass
 
 
-# ---------------------------------------------------------------- Yahoo realtime search
-
-def yahoo_search(http, query, pages):
-    """Return entries (newest first) from Yahoo! Realtime Search for one query."""
-    url = "https://search.yahoo.co.jp/realtime/search?" + urllib.parse.urlencode(
-        {"p": query, "md": "h", "ei": "UTF-8"})
-    html = http.get(url, want_json=False)
-    if not html:
-        return []
-    m = re.search(r'<script id="__NEXT_DATA__"[^>]*>(.*?)</script>', html, re.S)
-    if not m:
-        log("  ! Yahoo page layout changed; no __NEXT_DATA__ for %r" % query)
-        return []
-    try:
-        tl = json.loads(m.group(1))["props"]["pageProps"]["pageData"]["timeline"]
-    except (KeyError, ValueError):
-        return []
-    entries = list(tl.get("entry") or [])
-    total = (tl.get("head") or {}).get("totalResultsAvailable", 0)
-    for page in range(1, pages):
-        if not entries or len(entries) >= total:
-            break
-        nxt = http.get("https://search.yahoo.co.jp/realtime/api/v1/pagination?" + urllib.parse.urlencode({
-            "p": query, "md": "h", "results": 40, "start": len(entries) + 1,
-            "oldestTweetId": entries[-1]["id"]}))
-        more = ((nxt or {}).get("timeline") or {}).get("entry") or []
-        if not more:
-            break
-        entries.extend(more)
-    return entries
+class SourceError(Exception):
+    pass
 
 
-def clean_yahoo_text(s):
-    return re.sub(r"\t(?:START|END)\t", "", s or "")
+# ---------------------------------------------------------------- X post sources
+#
+# Each source returns candidates: {"id": "<post id>", "likes": int or None}. Everything after
+# this step (thresholds, threads, GitHub) is the same whichever source found the post.
 
+def ids_from_text(text):
+    out = []
+    for pid in STATUS_URL.findall(text or ""):
+        if pid not in out:
+            out.append(pid)
+    return out
+
+
+def iso_utc(ts):
+    return dt.datetime.fromtimestamp(ts, dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def source_x_api(http, args, since, until):
+    """Official X API v2 recent search. Billed per post returned (about $0.005 each)."""
+    token = os.environ.get("X_BEARER_TOKEN") or os.environ.get("TWITTER_BEARER_TOKEN")
+    if not token:
+        raise SourceError("x-api needs X_BEARER_TOKEN (console.x.com, pay-per-use credits).")
+    since = max(since, time.time() - 7 * 86400 + 120)  # recent search covers 7 days
+    until = min(until, time.time() - 30)
+    per_query = max(10, args.max_posts // len(X_API_QUERIES))
+    out, read = {}, 0
+    for q in X_API_QUERIES:
+        got, token_next = 0, None
+        while got < per_query:
+            params = {
+                "query": q, "max_results": max(10, min(100, per_query - got)),
+                "start_time": iso_utc(since), "end_time": iso_utc(until),
+                "sort_order": "relevancy", "tweet.fields": "public_metrics,referenced_tweets",
+            }
+            if token_next:
+                params["next_token"] = token_next
+            d = http.get("https://api.x.com/2/tweets/search/recent?" + urllib.parse.urlencode(params),
+                         headers={"Authorization": "Bearer " + token}, strict=True) or {}
+            posts = d.get("data") or []
+            got += len(posts)
+            read += len(posts)
+            for p in posts:
+                likes = (p.get("public_metrics") or {}).get("like_count")
+                out.setdefault(p["id"], {"id": p["id"], "likes": likes})
+            token_next = (d.get("meta") or {}).get("next_token")
+            if not posts or not token_next:
+                break
+        log("x-api %-60r -> %d posts" % (q[:60], got))
+    log("x-api read %d posts (about $%.2f at $0.005 a post)" % (read, read * 0.005))
+    return list(out.values())
+
+
+def grok_prompt(since, until, n):
+    fmt = "%Y-%m-%d %H:%M"
+    return GROK_PROMPT.format(since=dt.datetime.fromtimestamp(since, dt.timezone.utc).strftime(fmt),
+                              until=dt.datetime.fromtimestamp(until, dt.timezone.utc).strftime(fmt), n=n)
+
+
+def source_xai(http, args, since, until):
+    """xAI Responses API with the x_search tool. Billed per post fetched plus tokens."""
+    key = os.environ.get("XAI_API_KEY")
+    if not key:
+        raise SourceError("xai needs XAI_API_KEY (console.x.ai).")
+    day = lambda ts: dt.datetime.fromtimestamp(ts, dt.timezone.utc).strftime("%Y-%m-%d")
+    body = {
+        "model": args.xai_model,
+        "input": [{"role": "user", "content": grok_prompt(since, until, 40)}],
+        # to_date is exclusive, so add a day.
+        "tools": [{"type": "x_search", "from_date": day(since), "to_date": day(until + 86400)}],
+        "max_turns": 4,
+    }
+    d = http.get("https://api.x.ai/v1/responses", data=body, timeout=240, retries=1, strict=True,
+                 headers={"Authorization": "Bearer " + key}) or {}
+    usage = ((d.get("usage") or {}).get("server_side_tool_usage_details") or {})
+    if usage:
+        log("xai usage: %s" % json.dumps(usage))
+    ids = ids_from_text(json.dumps(d, ensure_ascii=False))
+    log("xai x_search -> %d posts" % len(ids))
+    return [{"id": i, "likes": None} for i in ids]
+
+
+def find_grok():
+    for c in (shutil.which("grok"), os.path.expanduser("~/.grok/bin/grok")):
+        if c and os.path.exists(c):
+            return c
+    return None
+
+
+def source_grok_cli(http, args, since, until):
+    """Grok Build CLI (1.x) x_search, signed in with a SuperGrok / X Premium account."""
+    grok = find_grok()
+    if not grok:
+        raise SourceError("grok-cli needs the Grok Build CLI on PATH (~/.grok/bin/grok).")
+    chk = subprocess.run([grok, "models"], capture_output=True, text=True, timeout=60)
+    if "not authenticated" in (chk.stdout + chk.stderr).lower():
+        raise SourceError("Grok CLI is signed out. Run `grok login --device-code` and sign in, "
+                          "then retry.")
+    cmd = [grok, "--no-subagents", "--max-turns", "6", "--reasoning-effort", "low",
+           "-p", grok_prompt(since, until, 40)]
+    log("grok-cli: searching X (takes 30 s to a few minutes)...")
+    r = subprocess.run(cmd, capture_output=True, text=True, timeout=600)
+    text = r.stdout + "\n" + r.stderr
+    if "not signed in" in text.lower():
+        raise SourceError("Grok CLI session expired. Run `grok login --device-code`, then retry.")
+    ids = ids_from_text(text)
+    log("grok-cli x_search -> %d posts" % len(ids))
+    return [{"id": i, "likes": None} for i in ids]
+
+
+SOURCES = {"x-api": source_x_api, "xai": source_xai, "grok-cli": source_grok_cli}
+
+
+def pick_source(args):
+    if args.source != "auto":
+        return args.source
+    if os.environ.get("X_BEARER_TOKEN") or os.environ.get("TWITTER_BEARER_TOKEN"):
+        return "x-api"
+    if os.environ.get("XAI_API_KEY"):
+        return "xai"
+    if find_grok():
+        return "grok-cli"
+    if args.post or args.posts_file:
+        return "posts"
+    raise SourceError(
+        "No way to search X is set up. Pick one:\n"
+        "  X_BEARER_TOKEN   official X API, about $0.005 a post read (console.x.com)\n"
+        "  XAI_API_KEY      xAI x_search, about $5 per 1k posts plus tokens (console.x.ai)\n"
+        "  grok CLI         Grok Build 1.x signed in with SuperGrok / X Premium, no extra cost\n"
+        "  --post URL ...   check posts you already found yourself, free")
+
+
+def manual_posts(args):
+    text = " ".join(args.post or [])
+    if args.posts_file:
+        with open(args.posts_file, encoding="utf-8") as f:
+            text += "\n" + f.read()
+    ids = ids_from_text(text) + [t for t in re.findall(r"(?<![\d/])\d{15,20}(?!\d)", text)]
+    seen = []
+    for i in ids:
+        if i not in seen:
+            seen.append(i)
+    return [{"id": i, "likes": None, "manual": True} for i in seen]
 
 # ---------------------------------------------------------------- fxtwitter
 
@@ -323,91 +454,54 @@ def check_repo(http, full, subpaths, cache, cache_hours):
 
 # ---------------------------------------------------------------- pipeline
 
-def collect(args, http, state):
+def collect(args, http, source):
     now = time.time()
     since = now - args.hours * 3600
-    seen_posts = {}
 
-    def in_window(ts):
-        return ts and since <= ts <= now + 600
-
-    # 1. search
-    link_entries, root_entries = {}, {}
-    for q in LINK_QUERIES:
-        es = yahoo_search(http, q, args.pages)
-        log("yahoo %-28r -> %d posts" % (q, len(es)))
-        for e in es:
-            if in_window(e.get("createdAt")):
-                link_entries[e["id"]] = e
-    for q in ROOT_QUERIES:
-        es = yahoo_search(http, q, args.pages)
-        log("yahoo %-28r -> %d posts" % (q, len(es)))
-        for e in es:
-            if (in_window(e.get("createdAt")) and e.get("likesCount", 0) >= args.min_likes
-                    and not e.get("inReplyTo") and ROOT_HINT.search(clean_yahoo_text(e.get("displayText")))):
-                root_entries[e["id"]] = e
-
-    # 2. verify on fxtwitter -> mentions: (repo, subpath, source post, how)
-    mentions = []
-
-    def add_mentions(urls, src, how, via=None):
-        for u in urls:
-            pr = parse_repo(u)
-            if pr:
-                mentions.append({"repo": pr[0], "sub": pr[1], "post": src, "how": how, "via": via})
-
-    def verified(st):
-        rec = post_record(st)
-        ok = (in_window(rec["created_ts"]) and rec["likes"] >= args.min_likes
-              and rec["bookmarks"] >= args.min_bookmarks)
-        return rec, ok
-
-    # Yahoo's like counts lag a little, so pre-filter loosely and let fxtwitter decide.
+    # 1. candidates from the chosen source, plus any posts passed in by hand
+    cands = {}
+    if source != "posts":
+        for c in SOURCES[source](http, args, since, now):
+            cands.setdefault(c["id"], c)
+    for c in manual_posts(args):
+        cands[c["id"]] = c
+    # Sources that report likes let us skip obvious misses before calling fxtwitter.
     floor = int(args.min_likes * 0.7)
-    top = {k: e for k, e in link_entries.items() if not e.get("inReplyTo") and e.get("likesCount", 0) >= floor}
-    replies = sorted((e for e in link_entries.values() if e.get("inReplyTo")),
-                     key=lambda e: -e.get("createdAt", 0))[:args.max_replies]
-    link_entries = dict(top, **{e["id"]: e for e in replies})
-    log("checking %d link posts and %d list posts on fxtwitter..." % (len(link_entries), len(root_entries)))
-    checked_roots = set()
-    for pid, e in sorted(link_entries.items(), key=lambda kv: -kv[1].get("likesCount", 0)):
-        st = fx_status(http, pid)
-        if not st:
-            continue
-        if e.get("inReplyTo"):
-            root = thread_root(http, st)
-            if root.get("id") in checked_roots and root.get("id") not in seen_posts:
-                continue
-            checked_roots.add(root.get("id"))
-            if root.get("id") != st.get("id"):
-                rec, ok = verified(root)
-                if ok and MUSE_WORD.search(post_text(root) + post_text(st)):
-                    seen_posts[rec["id"]] = rec
-                    add_mentions(post_urls(st), rec, "thread", via=post_record(st)["url"])
-                continue
-        rec, ok = verified(st)
-        if ok and MUSE_WORD.search(post_text(st)):
-            seen_posts[rec["id"]] = rec
-            add_mentions(post_urls(st), rec, "post")
+    cands = [c for c in cands.values() if c.get("likes") is None or c["likes"] >= floor]
+    cands.sort(key=lambda c: -(c.get("likes") or 0))
+    log("checking %d posts on fxtwitter..." % len(cands))
 
-    for pid in root_entries:
-        if pid in seen_posts:
-            continue
-        conv = fx_conversation(http, pid)
-        st = conv.get("status")
+    # 2. verify on fxtwitter, walk up to the thread root, collect the author's own links
+    mentions, checked_roots = [], set()
+    for c in cands:
+        st = fx_status(http, c["id"])
         if not st:
             continue
-        rec, ok = verified(st)
-        if not ok or not MUSE_WORD.search(post_text(st)):
+        rt = st.get("replying_to")
+        root = thread_root(http, st) if (rt or st.get("replying_to_status")) else st
+        rid = root.get("id")
+        if rid in checked_roots:
             continue
-        me = (st.get("author") or {}).get("screen_name")
-        urls = post_urls(st)
+        checked_roots.add(rid)
+        rec = post_record(root)
+        in_window = c.get("manual") or (rec["created_ts"] and since <= rec["created_ts"] <= now + 600)
+        if not (in_window and rec["likes"] >= args.min_likes and rec["bookmarks"] >= args.min_bookmarks):
+            continue
+        if not MUSE_WORD.search(post_text(root) + post_text(st)):
+            continue
+        own = post_urls(root)
+        urls = own + post_urls(st)
+        conv = fx_conversation(http, rid)
+        me = (root.get("author") or {}).get("screen_name")
         for r in (conv.get("thread") or []) + (conv.get("replies") or []):
             if (r.get("author") or {}).get("screen_name") == me:
                 urls += post_urls(r)
-        if any(parse_repo(u) for u in urls):
-            seen_posts[rec["id"]] = rec
-            add_mentions(urls, rec, "thread")
+        own_repos = {parse_repo(u) for u in own}
+        for u in urls:
+            pr = parse_repo(u)
+            if pr:
+                mentions.append({"repo": pr[0], "sub": pr[1], "post": rec,
+                                 "how": "post" if pr in own_repos else "thread"})
     return mentions
 
 
@@ -444,8 +538,6 @@ def build(args, http, state, mentions):
             it["subpaths"].add(m["sub"])
         p = dict(m["post"])
         p["how"] = m["how"]
-        if m["via"]:
-            p["link_in"] = m["via"]
         it["posts"].setdefault(p["id"], p)
 
     cache = state.setdefault("github_cache", {})
@@ -498,8 +590,8 @@ def fmt_n(n):
 
 def render_md(items, meta):
     L = ["# Muse skill scout report", "",
-         "Generated %s JST · window %sh · thresholds likes>=%s, bookmarks>=%s · %d repos (%d new)" % (
-             meta["generated_jst"], meta["hours"], meta["min_likes"], meta["min_bookmarks"],
+         "Generated %s JST · source %s · window %sh · thresholds likes>=%s, bookmarks>=%s · %d repos (%d new)" % (
+             meta["generated_jst"], meta.get("source", "?"), meta["hours"], meta["min_likes"], meta["min_bookmarks"],
              len(items), sum(1 for i in items if i["new"])), "",
          "Ranking = X engagement (likes + 3 x bookmarks, shared out across the repos one post "
          "lists) + GitHub stars + number of distinct recommenders + skill files present − red "
@@ -561,11 +653,16 @@ def main(argv=None):
     ap.add_argument("--min-stars", type=int, default=0, help="repo must have at least this many stars")
     ap.add_argument("--include-tools", action="store_true",
                     help="also report repos with no SKILL.md / skill.yaml (libraries, apps, references)")
-    ap.add_argument("--pages", type=int, default=3, help="Yahoo result pages per query, 40 posts each")
+    ap.add_argument("--source", default="auto", choices=["auto", "x-api", "xai", "grok-cli", "posts"],
+                    help="where to search X (auto: X_BEARER_TOKEN, then XAI_API_KEY, then grok CLI)")
+    ap.add_argument("--post", nargs="*", metavar="URL", help="post URLs or IDs to check as well")
+    ap.add_argument("--posts-file", help="text file with post URLs or IDs to check as well")
+    ap.add_argument("--max-posts", type=int, default=150,
+                    help="x-api: most posts read per run, split across queries (cost ~$0.005 each)")
+    ap.add_argument("--xai-model", default=os.environ.get("XAI_MODEL", "grok-4.7"),
+                    help="xai: model for the x_search call (env XAI_MODEL)")
     ap.add_argument("--max-repos", type=int, default=None,
                     help="check at most this many repos on GitHub (default 40 with GITHUB_TOKEN, else 28)")
-    ap.add_argument("--max-replies", type=int, default=40,
-                    help="at most this many reply posts with GitHub links get their thread walked")
     ap.add_argument("--new-only", action="store_true", help="report only repos not seen in earlier runs")
     ap.add_argument("--out", default="scout-out/report", help="output path prefix (writes .json and .md)")
     ap.add_argument("--state", default="scout-out/state.json", help="state file for dedupe and cache")
@@ -577,15 +674,22 @@ def main(argv=None):
     http = Http(delay=args.delay, github_token=os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN"))
     if args.max_repos is None:
         args.max_repos = 40 if http.github_token else 28
+    try:
+        source = pick_source(args)
+        log("source: %s" % source)
+        mentions = collect(args, http, source)
+    except SourceError as e:
+        log("error: %s" % e)
+        print(json.dumps({"error": str(e)}))
+        return 2
     state = load_state(args.state)
-    mentions = collect(args, http, state)
     items = build(args, http, state, mentions)
     if args.new_only:
         items = [i for i in items if i["new"]]
     meta = {
         "generated_jst": dt.datetime.now(JST).strftime("%Y-%m-%d %H:%M"),
         "hours": args.hours, "min_likes": args.min_likes, "min_bookmarks": args.min_bookmarks,
-        "min_stars": args.min_stars, "version": VERSION, "github_rate_remaining": http.gh_remaining,
+        "min_stars": args.min_stars, "version": VERSION, "source": source, "github_rate_remaining": http.gh_remaining,
     }
     save_json(args.out + ".json", {"meta": meta, "repos": items})
     with open(args.out + ".md", "w", encoding="utf-8") as f:
