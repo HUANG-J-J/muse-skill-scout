@@ -1,0 +1,5 @@
+name: "muse_skill_scout"
+title: "Muse Skill Scout"
+description: "Find GitHub skill repos for Muse that are getting real praise on X: searches public X posts (no login), keeps only posts above like and bookmark thresholds, checks each repo on GitHub (stars, SKILL.md, red flags) and reports a ranked list. Read-only; never installs anything."
+category: "Work and knowledge"
+include_in_prompt: false
