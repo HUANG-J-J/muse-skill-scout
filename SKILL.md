@@ -25,12 +25,21 @@ X has no free search, so the search step uses whichever of these is set up (`--s
 
 | `--source` | Needs | Cost |
 |---|---|---|
+| `cookie` | a throwaway X account's `auth_token` + `ct0` cookies, and the `twscrape` Python package | free |
 | `x-api` | `X_BEARER_TOKEN` env var (official X API, pay-per-use) | about $0.005 a post read, capped by `--max-posts` (default 150, so ≤ $0.75 a run) |
 | `xai` | `XAI_API_KEY` env var | about $5 per 1k posts fetched plus tokens |
 | `grok-cli` | Grok Build 1.x CLI signed in (same setup as the `grok_x_search` skill) | no extra cost beyond the user's plan |
 | `posts` | post URLs via `--post URL ...` or `--posts-file` | free |
 
-- If the script exits with "No way to search X is set up", tell the user the four options with their costs and let them choose. Do not pick a paid one for them.
+- If the script exits with "No way to search X is set up", tell the user the options with their costs and let them choose. Do not pick a paid one for them.
+
+### Burner account (`cookie`) setup
+
+- Only ever with a **throwaway account made for this**. If the user offers cookies of their main account, refuse and explain: the cookies give full control of the account, and automated searching is against X's rules and can get the account locked.
+- The user registers the account and copies `auth_token` and `ct0` from x.com → DevTools → Application → Cookies. If they hand them to you, write them to `~/.config/muse-skill-scout/x_cookies.txt` as `auth_token=...; ct0=...`, run `chmod 600` on it, and never repeat the values back, log them or put them in reports, memory or other files.
+- Install the dependency once, with the user's OK: `python3 -m pip install --user "twscrape>=0.21"` (Python 3.10+).
+- If a run fails with "No account available" or "Logged-out", the cookies expired or X locked the account. Ask the user to sign in on x.com (clearing any verification X shows) and send fresh cookies. Do not try to bypass X's checks.
+- Keep it to the scheduled run plus the occasional manual one. Do not loop searches.
 - Never ask the user to paste a token or key into chat. They set environment variables themselves.
 - If `grok-cli` reports the session expired, follow the `grok_x_search` skill's device-code sign-in with the user present, then re-run.
 - Free route without any key: use your own web search to find x.com post URLs about Muse skills (for example `site:x.com Muse スキル github`), then pass them with `--post`. Thresholds still apply.
@@ -78,7 +87,7 @@ When the user wants a daily digest, schedule one run a day at the time they choo
 
 ## Limits
 
-- The X API source is keyword-based (`muse url:github.com` and a Muse + github / skill / スキル query). `xai` and `grok-cli` let Grok choose posts, so results vary between runs.
+- The X API and cookie sources are keyword-based (`muse url:github.com` and a Muse + github / skill / スキル query). `xai` and `grok-cli` let Grok choose posts, so results vary between runs.
 - Links that appear only in images, or in replies beyond the first page of the conversation, are missed.
 - fxtwitter is an unofficial route. If it changes format the script logs a warning and returns fewer results. Say so instead of guessing.
 - Like and bookmark counts are snapshots taken at run time.

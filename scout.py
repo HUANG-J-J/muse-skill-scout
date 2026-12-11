@@ -3,6 +3,7 @@
 
 Pipeline:
   1. Find candidate X posts that mention Muse and point at GitHub, from one source:
+       cookie    X's own search signed in as a burner account (twscrape), free
        x-api     official X API v2 recent search (X_BEARER_TOKEN, pay-per-use)
        xai       xAI Responses API with the x_search tool (XAI_API_KEY)
        grok-cli  Grok Build CLI's x_search (SuperGrok / X Premium sign-in)
@@ -30,7 +31,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-VERSION = "0.2.0"
+VERSION = "0.3.0"
 # Cloudflare in front of fxtwitter rejects short user agents, so send a browser-like one.
 UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
       "(KHTML, like Gecko) Chrome/131.0 Safari/537.36")
@@ -257,12 +258,90 @@ def source_grok_cli(http, args, since, until):
     return [{"id": i, "likes": None} for i in ids]
 
 
-SOURCES = {"x-api": source_x_api, "xai": source_xai, "grok-cli": source_grok_cli}
+DEFAULT_COOKIES_FILE = "~/.config/muse-skill-scout/x_cookies.txt"
+
+
+def load_x_cookies(args):
+    """auth_token + ct0 of a burner X account, from env vars or the cookies file."""
+    tok, ct0 = os.environ.get("X_AUTH_TOKEN"), os.environ.get("X_CT0")
+    if tok and ct0:
+        return "auth_token=%s; ct0=%s" % (tok.strip(), ct0.strip())
+    path = os.path.expanduser(args.cookies_file or DEFAULT_COOKIES_FILE)
+    if not os.path.exists(path):
+        return None
+    with open(path, encoding="utf-8") as f:
+        raw = f.read().strip()
+    if raw.startswith("{"):
+        d = json.loads(raw)
+        return "auth_token=%s; ct0=%s" % (d["auth_token"], d["ct0"])
+    # Accepts "auth_token=..; ct0=..", "auth_token: ..", and tab-separated rows copied from DevTools.
+    found = dict(re.findall(r"""(auth_token|ct0)["']?[\s=:]+["']?([A-Za-z0-9%_-]{3,})""", raw))
+    if "auth_token" in found and "ct0" in found:
+        return "auth_token=%s; ct0=%s" % (found["auth_token"], found["ct0"])
+    raise SourceError("Cookies file %s needs both auth_token and ct0." % path)
+
+
+def source_cookie(http, args, since, until):
+    """X's own search, signed in as a burner account through its browser cookies (twscrape).
+
+    Free, but automated use of a logged-in account is against X's rules and the account can
+    be locked. Use a throwaway account, never your main one.
+    """
+    cookies = load_x_cookies(args)
+    if not cookies:
+        raise SourceError("cookie source needs X_AUTH_TOKEN + X_CT0, or a cookies file at %s."
+                          % (args.cookies_file or DEFAULT_COOKIES_FILE))
+    try:
+        import asyncio
+        from twscrape import API, gather
+    except ImportError:
+        raise SourceError("cookie source needs twscrape: python3 -m pip install --user 'twscrape>=0.21' "
+                          "(Python 3.10+).")
+    try:
+        from twscrape import set_log_level
+        set_log_level("WARNING")
+    except Exception:
+        pass
+
+    stamp = dt.datetime.fromtimestamp(since, dt.timezone.utc).strftime("%Y-%m-%d_%H:%M:%S_UTC")
+    floor = max(1, int(args.min_likes * 0.7))
+    queries = [
+        "muse url:github.com min_faves:%d since:%s -filter:retweets" % (floor, stamp),
+        "muse (github OR リポジトリ OR スキル OR skill OR skills) min_faves:%d since:%s "
+        "-filter:replies -filter:retweets" % (floor, stamp),
+    ]
+    db = os.path.join(os.path.dirname(os.path.abspath(args.state)), "x_session.db")
+
+    async def run():
+        api = API(db, raise_when_no_account=True, wait_timeout=90)
+        await api.pool.add_account_cookies("scout", cookies)
+        out = {}
+        for q in queries:
+            got = await gather(api.search(q, limit=max(20, args.max_posts // len(queries))))
+            log("cookie %-60r -> %d posts" % (q[:60], len(got)))
+            for t in got:
+                out.setdefault(str(t.id), {"id": str(t.id), "likes": getattr(t, "likeCount", None)})
+        return list(out.values())
+
+    try:
+        return asyncio.run(run())
+    except SourceError:
+        raise
+    except Exception as e:  # twscrape raises its own types; keep the message, drop the cookies
+        msg = re.sub(r"(auth_token|ct0)=[^;\s]+", r"\1=***", str(e))[:300]
+        raise SourceError("X search with the burner account failed: %s: %s. If the account was "
+                          "locked or logged out, sign in on x.com again and refresh the cookies."
+                          % (type(e).__name__, msg))
+
+
+SOURCES = {"cookie": source_cookie, "x-api": source_x_api, "xai": source_xai, "grok-cli": source_grok_cli}
 
 
 def pick_source(args):
     if args.source != "auto":
         return args.source
+    if load_x_cookies(args):
+        return "cookie"
     if os.environ.get("X_BEARER_TOKEN") or os.environ.get("TWITTER_BEARER_TOKEN"):
         return "x-api"
     if os.environ.get("XAI_API_KEY"):
@@ -273,6 +352,8 @@ def pick_source(args):
         return "posts"
     raise SourceError(
         "No way to search X is set up. Pick one:\n"
+        "  burner account   cookies of a throwaway X account + twscrape, free\n"
+        "                   (X_AUTH_TOKEN + X_CT0, or ~/.config/muse-skill-scout/x_cookies.txt)\n"
         "  X_BEARER_TOKEN   official X API, about $0.005 a post read (console.x.com)\n"
         "  XAI_API_KEY      xAI x_search, about $5 per 1k posts plus tokens (console.x.ai)\n"
         "  grok CLI         Grok Build 1.x signed in with SuperGrok / X Premium, no extra cost\n"
@@ -653,12 +734,14 @@ def main(argv=None):
     ap.add_argument("--min-stars", type=int, default=0, help="repo must have at least this many stars")
     ap.add_argument("--include-tools", action="store_true",
                     help="also report repos with no SKILL.md / skill.yaml (libraries, apps, references)")
-    ap.add_argument("--source", default="auto", choices=["auto", "x-api", "xai", "grok-cli", "posts"],
-                    help="where to search X (auto: X_BEARER_TOKEN, then XAI_API_KEY, then grok CLI)")
+    ap.add_argument("--source", default="auto", choices=["auto", "cookie", "x-api", "xai", "grok-cli", "posts"],
+                    help="where to search X (auto: burner cookies, X_BEARER_TOKEN, XAI_API_KEY, grok CLI)")
+    ap.add_argument("--cookies-file",
+                    help="cookie source: file with auth_token and ct0 (default ~/.config/muse-skill-scout/x_cookies.txt)")
     ap.add_argument("--post", nargs="*", metavar="URL", help="post URLs or IDs to check as well")
     ap.add_argument("--posts-file", help="text file with post URLs or IDs to check as well")
     ap.add_argument("--max-posts", type=int, default=150,
-                    help="x-api: most posts read per run, split across queries (cost ~$0.005 each)")
+                    help="x-api / cookie: most posts read per run, split across queries (x-api: ~$0.005 each)")
     ap.add_argument("--xai-model", default=os.environ.get("XAI_MODEL", "grok-4.7"),
                     help="xai: model for the x_search call (env XAI_MODEL)")
     ap.add_argument("--max-repos", type=int, default=None,

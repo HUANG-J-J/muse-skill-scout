@@ -1,3 +1,5 @@
 scout-out/
+x_session.db
+x_cookies*
 __pycache__/
 *.pyc

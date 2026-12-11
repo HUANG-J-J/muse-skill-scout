@@ -6,10 +6,11 @@ A skill for Meta's **Muse** that goes onto X, finds the GitHub skill repos peopl
 
 ```
 search X (pick one)          verify (free)          GitHub (free)
-  X API recent search   ──►  fxtwitter API    ──►  repo API + raw files  ──►  report.md / report.json
-  xAI x_search               likes, bookmarks,     stars, last push,          ranked, deduped,
-  Grok CLI x_search          t.co links, quotes,   SKILL.md / skill.yaml,     new repos marked
-  post URLs you paste        self-reply threads    red-flag scan
+  burner account cookies ──► fxtwitter API    ──►  repo API + raw files  ──►  report.md / report.json
+  X API recent search        likes, bookmarks,     stars, last push,          ranked, deduped,
+  xAI x_search               t.co links, quotes,   SKILL.md / skill.yaml,     new repos marked
+  Grok CLI x_search          self-reply threads    red-flag scan
+  post URLs you paste
 ```
 
 ## Why
@@ -29,16 +30,29 @@ Ranking: `2·log10(1 + E) + 0.5·log10(1 + stars) + 0.7·(extra recommenders) + 
 
 ## Pick how it searches X
 
-X has no free search anymore (Nitter and xcancel are gone), so you bring one of these. Only the search step needs it; verifying posts and checking GitHub stay free.
+X has no anonymous search anymore (Nitter and xcancel are gone), so you bring one of these. Only the search step needs it; verifying posts and checking GitHub stay free.
 
 | Source | Set up | Cost per daily run | Notes |
 |---|---|---|---|
+| `cookie` | a **throwaway** X account's `auth_token` + `ct0` cookies, and `pip install twscrape` | free | X's own search, all languages, `min_faves:` filtering. Against X's automation rules; the account can get locked. See below. |
 | `x-api` | `X_BEARER_TOKEN` from [console.x.com](https://console.x.com) | ≤ $0.75 (≤ 150 posts × $0.005, `--max-posts`) | Official, exact counts, most complete. Prepaid pay-per-use credits. |
 | `xai` | `XAI_API_KEY` from [console.x.ai](https://console.x.ai) | roughly $0.5–1.5 ($5 / 1k posts fetched + tokens) | Grok picks the posts, so recall varies run to run. Model via `--xai-model` / `XAI_MODEL`. |
 | `grok-cli` | Grok Build **1.x** CLI signed in with SuperGrok / X Premium (see [muse-grok-x-search](https://github.com/kgmkm/muse-grok-x-search)) | $0 extra, uses your plan's allowance | Sessions expire; re-run `grok login --device-code`. 2.x "unified" builds can't use x_search. |
 | `posts` | nothing: `--post URL ...` or `--posts-file` | free | You (or Muse's web search) find the posts; the script scores them. |
 
 `--source auto` (default) uses the first one available in that order. `--post` URLs are checked on top of any source.
+
+### Burner account setup (`cookie`)
+
+1. Register a new X account just for this. **Never use your main account**: the cookies are full access to the account, and automated use can get it locked.
+2. Log into x.com with it in a browser, open DevTools (F12) → Application → Cookies → `https://x.com`, and copy `auth_token` and `ct0`.
+3. Give them to the script, either as env vars `X_AUTH_TOKEN` / `X_CT0`, or in `~/.config/muse-skill-scout/x_cookies.txt` (`chmod 600`):
+   ```
+   auth_token=...; ct0=...
+   ```
+4. Install [twscrape](https://github.com/vladkens/twscrape) (Python 3.10+): `python3 -m pip install --user "twscrape>=0.21"`.
+
+Notes: a run makes two searches (a few requests), far below X's limits, but a brand-new account used from a cloud IP is still the kind X flags. If X asks the account to verify, do it in the browser and refresh the cookies. twscrape keeps the session in `x_session.db` next to the state file; treat that file like the cookies. If X changes its web API and twscrape breaks, update twscrape or switch source.
 
 ## Install in Muse
 
@@ -63,7 +77,7 @@ For a daily card board with read / consider / adopt buttons, paste [`PROMPT.md`]
 It's one Python file, standard library only (3.8+). It works from a laptop, a cron job or another agent too.
 
 ```bash
-export X_BEARER_TOKEN=...                           # or XAI_API_KEY, or a signed-in grok CLI
+export X_AUTH_TOKEN=... X_CT0=...                   # burner account; or X_BEARER_TOKEN / XAI_API_KEY / grok CLI
 python3 scout.py --hours 168                       # last 7 days
 python3 scout.py --hours 24 --new-only             # daily: only repos not seen before
 python3 scout.py --hours 72 --include-tools --min-stars 50   # also libraries and apps
@@ -77,9 +91,10 @@ python3 scout.py --post https://x.com/user/status/123... https://x.com/...   # f
 | `--min-stars` | 0 | GitHub star floor |
 | `--include-tools` | off | also report repos with no `SKILL.md` / `skill.yaml` (three.js, FFmpeg and so on) |
 | `--new-only` | off | hide repos reported in earlier runs |
-| `--source` | auto | `x-api`, `xai`, `grok-cli` or `posts` |
+| `--source` | auto | `cookie`, `x-api`, `xai`, `grok-cli` or `posts` |
+| `--cookies-file` | `~/.config/muse-skill-scout/x_cookies.txt` | cookie source: burner account's `auth_token` and `ct0` |
 | `--post` / `--posts-file` | | extra post URLs or IDs to check (ignore `--hours`, still need the thresholds) |
-| `--max-posts` | 150 | x-api spending cap: most posts read per run |
+| `--max-posts` | 150 | most posts read per run (x-api spending cap; cookie volume cap) |
 | `--xai-model` | `grok-4.7` | xai model (or env `XAI_MODEL`) |
 | `--max-repos` | 28 (40 with token) | GitHub checks per run, strongest X signal first |
 | `--out` / `--state` | `scout-out/report`, `scout-out/state.json` | outputs; state holds dedupe and a 24h GitHub cache |
@@ -94,7 +109,8 @@ See [`examples/sample-report.md`](examples/sample-report.md), a real run on post
 
 - Links that appear only inside images are missed, and so are links deeper than the first page of replies.
 - fxtwitter is an unofficial, unauthenticated route. If it changes format, the script logs it and returns fewer results instead of guessing.
-- The X API source runs two keyword queries (`muse url:github.com`, and Muse + github / skill / スキル for list posts). Posts that never say "Muse" in text are out of reach.
+- The cookie source depends on twscrape keeping up with X's web app, and on the burner account staying unlocked.
+- The X API and cookie sources run two keyword queries (`muse url:github.com`, and Muse + github / skill / スキル for list posts). Posts that never say "Muse" in text are out of reach.
 - The `xai` and `grok-cli` sources let Grok choose which posts to return, so two runs can differ. Verification afterwards is the same.
 - "Mentions Muse" is a keyword match. The skill tells Muse to drop posts about the band or other products; when run standalone, skim the report.
 - A red flag means "read this part", not "malicious". A cookie-based X connector will always mention cookies.
@@ -118,6 +134,7 @@ MIT
 **Xで評判のMuse向けスキルリポジトリを自動で探すスキル**です。
 
 - X の検索は次のどれかを使います：X API（`X_BEARER_TOKEN`、1回あたり最大約$0.75）／xAI の x_search（`XAI_API_KEY`）／Grok Build CLI（SuperGrok・X Premium なら追加費用なし）／ポストのURLを直接渡す（無料）。
+- いちばん手軽なのは**捨てアカ**の Cookie（`auth_token` と `ct0`）を使う方法で、無料です。メインアカウントは絶対に使わないでください（自動操作はXの規約違反で、凍結されることがあります）。
 - 「Museに触れていて github.com のリンクがあるポスト」と「○選↓」形式のまとめポスト（リンクは本人のリプ欄）を集めます。
 - fxtwitter でいいね・ブックマーク・投稿日時を実測し、閾値（初期値：いいね20／ブックマーク5）を超えたものだけ残します。
 - GitHub でスター数・最終更新・ライセンス・`SKILL.md` / `skill.yaml` の有無を確認し、`SKILL.md` に危ない記述（`curl | sh`、Cookie や `auth_token`、パスワード、秘密鍵など）がないかざっと見ます。
@@ -132,6 +149,7 @@ MIT
 **让 Muse 上 X 去找大家都在夸的 Muse 技能仓库。**
 
 - 搜 X 四选一：X 官方 API（`X_BEARER_TOKEN`，每次最多约 $0.75）、xAI 的 x_search（`XAI_API_KEY`）、Grok Build CLI（有 SuperGrok / X Premium 就不额外花钱）、直接贴帖子链接（免费）。
+- 最省事的是用**小号**的 Cookie（`auth_token` 和 `ct0`）登录 X 自己的搜索，免费。千万别用大号：自动化操作违反 X 规则，号可能被锁。
 - 找提到 Muse 且带 github.com 链接的帖子，以及「N 选↓」这类链接放在作者自己回复里的合集帖。
 - 用 fxtwitter 实测赞数、收藏数和发帖时间，只留过阈值的帖子（默认赞 ≥20、收藏 ≥5）。
 - 去 GitHub 查 star、最近更新、许可证，看有没有 `SKILL.md` / `skill.yaml`，再扫一遍 `SKILL.md` 里的危险写法（`curl | sh`、Cookie / `auth_token`、密码、私钥等）。
