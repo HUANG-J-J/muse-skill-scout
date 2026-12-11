@@ -2,8 +2,10 @@
 """muse-skill-scout: find GitHub skill repos that people on X are praising for Meta's Muse.
 
 Pipeline:
-  1. Find candidate X posts that mention Muse and point at GitHub, from one source:
+  1. Find candidate X posts that mention Muse and point at GitHub. Every source that is set
+     up runs and the results are merged; a source that fails is skipped:
        cookie    X's own search signed in as a burner account (twscrape), free
+       xkit      muse-xkit's login-free search (search-engine indexes + Nitter), free
        x-api     official X API v2 recent search (X_BEARER_TOKEN, pay-per-use)
        xai       xAI Responses API with the x_search tool (XAI_API_KEY)
        grok-cli  Grok Build CLI's x_search (SuperGrok / X Premium sign-in)
@@ -31,7 +33,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-VERSION = "0.3.0"
+VERSION = "0.4.0"
 # Cloudflare in front of fxtwitter rejects short user agents, so send a browser-like one.
 UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
       "(KHTML, like Gecko) Chrome/131.0 Safari/537.36")
@@ -334,30 +336,91 @@ def source_cookie(http, args, since, until):
                           % (type(e).__name__, msg))
 
 
-SOURCES = {"cookie": source_cookie, "x-api": source_x_api, "xai": source_xai, "grok-cli": source_grok_cli}
+DEFAULT_XKIT = "~/workspace/custom-skills/muse-xkit/scripts/xkit.py"
+# xkit drops search operators, so plain words only.
+XKIT_QUERIES = ["Muse github", "Muse スキル github", "Muse skill github"]
 
 
-def pick_source(args):
-    if args.source != "auto":
-        return args.source
-    if load_x_cookies(args):
-        return "cookie"
-    if os.environ.get("X_BEARER_TOKEN") or os.environ.get("TWITTER_BEARER_TOKEN"):
-        return "x-api"
-    if os.environ.get("XAI_API_KEY"):
-        return "xai"
-    if find_grok():
-        return "grok-cli"
-    if args.post or args.posts_file:
-        return "posts"
-    raise SourceError(
-        "No way to search X is set up. Pick one:\n"
-        "  burner account   cookies of a throwaway X account + twscrape, free\n"
-        "                   (X_AUTH_TOKEN + X_CT0, or ~/.config/muse-skill-scout/x_cookies.txt)\n"
-        "  X_BEARER_TOKEN   official X API, about $0.005 a post read (console.x.com)\n"
-        "  XAI_API_KEY      xAI x_search, about $5 per 1k posts plus tokens (console.x.ai)\n"
-        "  grok CLI         Grok Build 1.x signed in with SuperGrok / X Premium, no extra cost\n"
-        "  --post URL ...   check posts you already found yourself, free")
+def find_xkit(args):
+    for c in (args.xkit, os.environ.get("MUSE_XKIT"), DEFAULT_XKIT):
+        if c and os.path.isfile(os.path.expanduser(c)):
+            return os.path.expanduser(c)
+    return None
+
+
+def source_xkit(http, args, since, until):
+    """muse-xkit's login-free search (search-engine indexes of x.com plus public Nitter).
+
+    Free and account-free, but not real-time and it cannot filter by date, links or likes;
+    the fxtwitter checks after this step apply those filters.
+    """
+    path = find_xkit(args)
+    if not path:
+        raise SourceError("xkit source needs muse-xkit (github.com/Jonnyhlkw/muse-xkit); "
+                          "pass --xkit or set MUSE_XKIT to its scripts/xkit.py.")
+    ids = []
+    for q in XKIT_QUERIES:
+        try:
+            r = subprocess.run([sys.executable, path, "search", q, "--count", "20"],
+                               capture_output=True, text=True, encoding="utf-8", errors="replace",
+                               timeout=240)
+        except subprocess.TimeoutExpired:
+            log("xkit %-24r -> timeout" % q)
+            continue
+        got = ids_from_text(r.stdout)
+        log("xkit %-24r -> %d posts" % (q, len(got)))
+        ids += [i for i in got if i not in ids]
+    return [{"id": i, "likes": None} for i in ids]
+
+
+SOURCES = {"cookie": source_cookie, "xkit": source_xkit, "grok-cli": source_grok_cli,
+           "x-api": source_x_api, "xai": source_xai}
+FREE_SOURCES = ["cookie", "xkit", "grok-cli"]   # tried together, results merged
+PAID_SOURCES = ["x-api", "xai"]                 # auto mode: only if the free ones find nothing
+
+SETUP_HELP = (
+    "No way to search X is set up. Any of these works, and several can run together:\n"
+    "  cookie     throwaway X account cookies + twscrape, free\n"
+    "             (X_AUTH_TOKEN + X_CT0, or ~/.config/muse-skill-scout/x_cookies.txt)\n"
+    "  xkit       muse-xkit installed (login-free, search-engine indexes), free\n"
+    "  grok-cli   Grok Build 1.x signed in with SuperGrok / X Premium, no extra cost\n"
+    "  x-api      X_BEARER_TOKEN, official X API, about $0.005 a post read\n"
+    "  xai        XAI_API_KEY, xAI x_search, about $5 per 1k posts plus tokens\n"
+    "  --post     post URLs you found yourself, free")
+
+
+def source_ready(name, args):
+    if name == "cookie":
+        try:
+            return bool(load_x_cookies(args))
+        except SourceError:
+            return True  # a broken cookies file should surface its error, not be skipped
+    if name == "xkit":
+        return bool(find_xkit(args))
+    if name == "grok-cli":
+        return bool(find_grok())
+    if name == "x-api":
+        return bool(os.environ.get("X_BEARER_TOKEN") or os.environ.get("TWITTER_BEARER_TOKEN"))
+    if name == "xai":
+        return bool(os.environ.get("XAI_API_KEY"))
+    return False
+
+
+def plan_sources(args):
+    """Return (primary, fallback): primary sources run and merge; fallback runs only if
+    primary found nothing, stopping at the first fallback that returns posts."""
+    spec = (args.source or "auto").strip().lower()
+    if spec == "auto":
+        return ([n for n in FREE_SOURCES if source_ready(n, args)],
+                [n for n in PAID_SOURCES if source_ready(n, args)])
+    if spec == "all":
+        return [n for n in FREE_SOURCES + PAID_SOURCES if source_ready(n, args)], []
+    names = [n.strip() for n in spec.split(",") if n.strip()]
+    bad = [n for n in names if n not in SOURCES and n != "posts"]
+    if bad:
+        raise SourceError("Unknown source(s): %s. Use auto, all, or a comma list of: %s, posts."
+                          % (", ".join(bad), ", ".join(SOURCES)))
+    return [n for n in names if n != "posts"], []
 
 
 def manual_posts(args):
@@ -535,17 +598,64 @@ def check_repo(http, full, subpaths, cache, cache_hours):
 
 # ---------------------------------------------------------------- pipeline
 
-def collect(args, http, source):
+def collect(args, http):
     now = time.time()
     since = now - args.hours * 3600
 
-    # 1. candidates from the chosen source, plus any posts passed in by hand
+    # 1. candidates from every planned source, merged, plus any posts passed in by hand
+    report, by_source = [], {}
+
+    def run(name):
+        t0 = time.time()
+        try:
+            got = SOURCES[name](http, args, since, now)
+            report.append({"source": name, "ok": True, "posts": len(got), "secs": round(time.time() - t0)})
+        except SourceError as e:
+            log("  ! %s: %s" % (name, e))
+            report.append({"source": name, "ok": False, "error": str(e)[:300]})
+            got = []
+        except Exception as e:  # one broken source must never stop the others
+            msg = re.sub(r"(auth_token|ct0)=[^;\s]+", r"\1=***", str(e))[:300]
+            log("  ! %s crashed: %s: %s" % (name, type(e).__name__, msg))
+            report.append({"source": name, "ok": False, "error": "%s: %s" % (type(e).__name__, msg)})
+            got = []
+        by_source[name] = {c["id"] for c in got}
+        return got
+
+    def merge(got):
+        for c in got:
+            old = cands.get(c["id"])
+            if old is None:
+                cands[c["id"]] = dict(c)
+            elif old.get("likes") is None and c.get("likes") is not None:
+                old["likes"] = c["likes"]
+
+    primary, fallback = plan_sources(args)
+    manual = manual_posts(args)
+    if not primary and not fallback and not manual:
+        raise SourceError(SETUP_HELP)
+    log("sources: %s%s" % (", ".join(primary) or "-",
+                           (" (paid fallback: %s)" % ", ".join(fallback)) if fallback else ""))
     cands = {}
-    if source != "posts":
-        for c in SOURCES[source](http, args, since, now):
-            cands.setdefault(c["id"], c)
-    for c in manual_posts(args):
+    for name in primary:
+        merge(run(name))
+    if not cands and fallback:
+        if primary:
+            log("free sources found nothing; trying paid fallback")
+        for name in fallback:
+            got = run(name)
+            merge(got)
+            if got:
+                break
+    if not cands and not manual and report and not any(r["ok"] for r in report):
+        raise SourceError("Every X source failed:\n" + "\n".join(
+            "  %s: %s" % (r["source"], r["error"]) for r in report))
+    for c in manual:
         cands[c["id"]] = c
+    if manual:
+        by_source["posts"] = {c["id"] for c in manual}
+        report.append({"source": "posts", "ok": True, "posts": len(manual)})
+
     # Sources that report likes let us skip obvious misses before calling fxtwitter.
     floor = int(args.min_likes * 0.7)
     cands = [c for c in cands.values() if c.get("likes") is None or c["likes"] >= floor]
@@ -553,7 +663,7 @@ def collect(args, http, source):
     log("checking %d posts on fxtwitter..." % len(cands))
 
     # 2. verify on fxtwitter, walk up to the thread root, collect the author's own links
-    mentions, checked_roots = [], set()
+    mentions, checked_roots, kept = [], set(), set()
     for c in cands:
         st = fx_status(http, c["id"])
         if not st:
@@ -581,9 +691,13 @@ def collect(args, http, source):
         for u in urls:
             pr = parse_repo(u)
             if pr:
+                kept.add(c["id"])
                 mentions.append({"repo": pr[0], "sub": pr[1], "post": rec,
                                  "how": "post" if pr in own_repos else "thread"})
-    return mentions
+    for r in report:
+        if r["ok"]:
+            r["kept"] = len(by_source.get(r["source"], set()) & kept)
+    return mentions, report
 
 
 def engagement(p):
@@ -671,9 +785,13 @@ def fmt_n(n):
 
 def render_md(items, meta):
     L = ["# Muse skill scout report", "",
-         "Generated %s JST · source %s · window %sh · thresholds likes>=%s, bookmarks>=%s · %d repos (%d new)" % (
-             meta["generated_jst"], meta.get("source", "?"), meta["hours"], meta["min_likes"], meta["min_bookmarks"],
+         "Generated %s JST · window %sh · thresholds likes>=%s, bookmarks>=%s · %d repos (%d new)" % (
+             meta["generated_jst"], meta["hours"], meta["min_likes"], meta["min_bookmarks"],
              len(items), sum(1 for i in items if i["new"])), "",
+         "Sources: " + " · ".join(
+             "%s %d posts, %d kept" % (r["source"], r["posts"], r.get("kept", 0)) if r["ok"]
+             else "%s ✗ (%s)" % (r["source"], r["error"].split("\n")[0][:80])
+             for r in meta.get("sources") or []), "",
          "Ranking = X engagement (likes + 3 x bookmarks, shared out across the repos one post "
          "lists) + GitHub stars + number of distinct recommenders + skill files present − red "
          "flags. Nothing here has been installed. Read every SKILL.md before adding it to Muse.", ""]
@@ -734,8 +852,11 @@ def main(argv=None):
     ap.add_argument("--min-stars", type=int, default=0, help="repo must have at least this many stars")
     ap.add_argument("--include-tools", action="store_true",
                     help="also report repos with no SKILL.md / skill.yaml (libraries, apps, references)")
-    ap.add_argument("--source", default="auto", choices=["auto", "cookie", "x-api", "xai", "grok-cli", "posts"],
-                    help="where to search X (auto: burner cookies, X_BEARER_TOKEN, XAI_API_KEY, grok CLI)")
+    ap.add_argument("--source", default="auto",
+                    help="auto (default): every free source that is set up (cookie, xkit, grok-cli), merged; "
+                         "paid x-api / xai only if those find nothing. all: every source that is set up. "
+                         "Or a comma list, e.g. cookie,xkit")
+    ap.add_argument("--xkit", help="xkit source: path to muse-xkit's scripts/xkit.py (or env MUSE_XKIT)")
     ap.add_argument("--cookies-file",
                     help="cookie source: file with auth_token and ct0 (default ~/.config/muse-skill-scout/x_cookies.txt)")
     ap.add_argument("--post", nargs="*", metavar="URL", help="post URLs or IDs to check as well")
@@ -758,9 +879,7 @@ def main(argv=None):
     if args.max_repos is None:
         args.max_repos = 40 if http.github_token else 28
     try:
-        source = pick_source(args)
-        log("source: %s" % source)
-        mentions = collect(args, http, source)
+        mentions, sources = collect(args, http)
     except SourceError as e:
         log("error: %s" % e)
         print(json.dumps({"error": str(e)}))
@@ -772,7 +891,7 @@ def main(argv=None):
     meta = {
         "generated_jst": dt.datetime.now(JST).strftime("%Y-%m-%d %H:%M"),
         "hours": args.hours, "min_likes": args.min_likes, "min_bookmarks": args.min_bookmarks,
-        "min_stars": args.min_stars, "version": VERSION, "source": source, "github_rate_remaining": http.gh_remaining,
+        "min_stars": args.min_stars, "version": VERSION, "sources": sources, "github_rate_remaining": http.gh_remaining,
     }
     save_json(args.out + ".json", {"meta": meta, "repos": items})
     with open(args.out + ".md", "w", encoding="utf-8") as f:

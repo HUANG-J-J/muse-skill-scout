@@ -12,26 +12,31 @@ Use the built-in web search instead for questions about one named repo, and `gro
 
 ## How it works
 
-`scout.py` sits next to this file. It needs Python 3.8+, network access, and one way to search X (below).
+`scout.py` sits next to this file. It needs Python 3.8+, network access, and at least one way to search X (below).
 
-1. One search source finds posts that mention Muse and link to github.com, plus popular "N picks ↓" posts whose links sit in the author's own replies.
+1. Every search source that is set up runs, and their results are merged. It finds posts that mention Muse and link to github.com, plus popular "N picks ↓" posts whose links sit in the author's own replies.
 2. The fxtwitter JSON API (`api.fxtwitter.com`, no login) verifies each post's likes, bookmarks and date, expands t.co links, reads the quoted post and walks the author's self-reply thread.
 3. The GitHub API checks each repo: stars, last push, license, archived, `SKILL.md` / `skill.yaml` files, and scans up to three `SKILL.md` files for red flags.
 4. Repos are ranked and written to a Markdown and a JSON report. Repos seen in earlier runs are marked so new ones stand out.
 
 ## Search sources
 
-X has no free search, so the search step uses whichever of these is set up (`--source auto` tries them in this order). Verifying posts and checking GitHub are free either way.
+X has no official free search, so the search step uses whichever of these are set up. With the default `--source auto`, every free source that is set up runs and the results are merged; paid sources run only if the free ones find nothing. A source that fails is skipped and named in the report's "Sources:" line, and the run continues with the rest. Verifying posts and checking GitHub are free either way.
 
 | `--source` | Needs | Cost |
 |---|---|---|
 | `cookie` | a throwaway X account's `auth_token` + `ct0` cookies, and the `twscrape` Python package | free |
+| `xkit` | the muse-xkit skill installed (found automatically at `~/workspace/custom-skills/muse-xkit`) | free, no account; not real-time |
 | `x-api` | `X_BEARER_TOKEN` env var (official X API, pay-per-use) | about $0.005 a post read, capped by `--max-posts` (default 150, so ≤ $0.75 a run) |
 | `xai` | `XAI_API_KEY` env var | about $5 per 1k posts fetched plus tokens |
 | `grok-cli` | Grok Build 1.x CLI signed in (same setup as the `grok_x_search` skill) | no extra cost beyond the user's plan |
 | `posts` | post URLs via `--post URL ...` or `--posts-file` | free |
 
 - If the script exits with "No way to search X is set up", tell the user the options with their costs and let them choose. Do not pick a paid one for them.
+- Read the report's "Sources:" line and tell the user about any source marked ✗ and what fixes it (fresh cookies, Grok sign-in and so on). If every source failed, the script exits with each one's error.
+- Never ask the user to paste a paid API key into chat. They set environment variables themselves.
+- If `grok-cli` reports the session expired, follow the `grok_x_search` skill's device-code sign-in with the user present, then re-run.
+- Free route without any setup: use your own web search to find x.com post URLs about Muse skills (for example `site:x.com Muse スキル github`), then pass them with `--post`. Thresholds still apply.
 
 ### Burner account (`cookie`) setup
 
@@ -40,9 +45,6 @@ X has no free search, so the search step uses whichever of these is set up (`--s
 - Install the dependency once, with the user's OK: `python3 -m pip install --user "twscrape>=0.21"` (Python 3.10+).
 - If a run fails with "No account available" or "Logged-out", the cookies expired or X locked the account. Ask the user to sign in on x.com (clearing any verification X shows) and send fresh cookies. Do not try to bypass X's checks.
 - Keep it to the scheduled run plus the occasional manual one. Do not loop searches.
-- Never ask the user to paste a token or key into chat. They set environment variables themselves.
-- If `grok-cli` reports the session expired, follow the `grok_x_search` skill's device-code sign-in with the user present, then re-run.
-- Free route without any key: use your own web search to find x.com post URLs about Muse skills (for example `site:x.com Muse スキル github`), then pass them with `--post`. Thresholds still apply.
 
 ## Running it
 
